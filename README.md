@@ -126,7 +126,7 @@ For additional walkthrough screenshots, slides, and demo notes, see [docs/assets
 ## Deployment
 
 ### Frontend (Vercel)
-1. Import [`Hous-Nous/Enterprise_RAG_Architecture`](https://github.com/Hous-Nous/Enterprise_RAG_Architecture) into Vercel.
+1. Import [`Haus-Nous/Enterprise_RAG_Architecture`](https://github.com/Haus-Nous/Enterprise_RAG_Architecture) into Vercel.
 2. Set **Root Directory** to `frontend`. `frontend/vercel.json` handles build settings and SPA fallback routing automatically.
 3. Optional: set `VITE_API_BASE_URL` to your deployed FastAPI origin. If unset or unreachable, visitors seamlessly land in **Interactive Demo Mode**.
 
@@ -140,7 +140,7 @@ The backend resolves its LLM provider automatically in this priority order:
 
 ```bash
 docker build -t enterprise-rag-api .
-docker run -p 8000:8000 \
+docker run -p 7860:7860 \
   -e OPENROUTER_API_KEY="your_key_here" \
   -e OPENROUTER_MODEL="openrouter/free" \
   -e CORS_ORIGINS="https://your-production-app.vercel.app" \
@@ -148,9 +148,9 @@ docker run -p 8000:8000 \
   enterprise-rag-api
 ```
 
-* **Render:** Deploy from `Dockerfile` and set `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, and `CORS_ORIGINS` as environment variables.
-* **Hugging Face Spaces (Docker):** Set `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, and `CORS_ORIGINS` as Space secrets/variables, and either set `PORT=7860` or `app_port: 8000` in Space settings.
-* **Offline fallback:** Omit cloud API keys and pass `-e OLLAMA_BASE_URL="http://host.docker.internal:11434"`.
+* **Render:** Deploy from `Dockerfile` and set `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, and `CORS_ORIGINS` as environment variables (Render injects `PORT` automatically).
+* **Hugging Face Spaces (Docker):** Defaults to port `7860` with non-root writable `/app/data` and `/app/.cache` directories. Set `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, and `CORS_ORIGINS` as Space secrets/variables.
+* **Local custom port / Offline fallback:** Pass `-e PORT=8000 -p 8000:8000`, and omit cloud API keys while passing `-e OLLAMA_BASE_URL="http://host.docker.internal:11434"`.
 
 ---
 
