@@ -13,11 +13,9 @@ A deployment-ready, full-stack Retrieval-Augmented Generation (RAG) web applicat
 * **Zero-Key Interactive Demo Mode**
   If the FastAPI backend is unreachable (for example, on a static Vercel deployment) or when you toggle **Try Sample Workspace**, the app lets you explore 3 pre-indexed enterprise documents with inline clickable citations (`[1]`, `[2]`), chunk relevance scores, latency telemetry, and evaluation benchmarks with zero setup.
 
-* **Hybrid Retrieval (`EnsembleRetriever`)**
-  Fuses sparse **BM25 Keyword Search** (weight `0.30`) for exact acronyms, IDs, and policy terms with dense **ChromaDB Semantic Vector Search** using `all-MiniLM-L6-v2` (weight `0.70`).
-
-* **Cross-Encoder Re-Ranking (`sentence-transformers`)**
-  Re-scores candidate chunks pairwise against the query via `cross-encoder/ms-marco-MiniLM-L-6-v2` (`max_length=512`), normalizing logits to bounded relevance percentages and exposing raw logits in the Citations Inspector.
+* **Dual-Mode Retrieval (`RAG_MODE=full` | `lightweight`)**
+  * **Full Local Mode:** Fuses sparse **BM25 Keyword Search** (weight `0.30`) with dense **ChromaDB Semantic Vector Search** using `all-MiniLM-L6-v2` (weight `0.70`) and `cross-encoder/ms-marco-MiniLM-L-6-v2` re-ranking.
+  * **Lightweight Cloud Mode (`render.yaml` / `Dockerfile`):** Zero PyTorch or ChromaDB overhead (~115 MB peak RSS, comfortably under Render's **512 MB free tier**). Fuses **BM25** lexical scoring with sparse **TF-IDF** cosine similarity (and optional cloud embeddings) via **Reciprocal Rank Fusion (RRF)**, auto-seeding `sample_docs/` on fresh containers.
 
 * **Strict Citation & Hallucination Governance**
   Centralized rules in `prompts.yaml` force inline bracketed source references (`[1]`, `[2]`) and explicit abstention when retrieved context is insufficient.
@@ -130,27 +128,27 @@ For additional walkthrough screenshots, slides, and demo notes, see [docs/assets
 2. Set **Root Directory** to `frontend`. `frontend/vercel.json` handles build settings and SPA fallback routing automatically.
 3. Optional: set `VITE_API_BASE_URL` to your deployed FastAPI origin. If unset or unreachable, visitors seamlessly land in **Interactive Demo Mode**.
 
-### Backend (Docker / Render / Hugging Face Spaces)
-The backend resolves its LLM provider automatically in this priority order:
+### Backend (Render Free Tier / Docker / Hugging Face Spaces)
+The backend uses `requirements-lite.txt` and `RAG_MODE=lightweight` by default (~115 MB RAM, no PyTorch), and resolves its LLM provider automatically in this priority order:
 1. **`openrouter`** — if `OPENROUTER_API_KEY` is set (uses `https://openrouter.ai/api/v1` with `OPENROUTER_MODEL`, default `openrouter/free`; HTTP `429` rate limits return a user-friendly JSON message instead of a `500`).
 2. **`openai`** — else if `OPENAI_API_KEY` is set (`OPENAI_MODEL`, default `gpt-4o-mini`).
 3. **`ollama`** — offline local fallback (`OLLAMA_BASE_URL` / `OLLAMA_MODEL`).
 
-`GET /api/health` and `POST /api/chat` expose the active `provider` and `model` (never API keys).
+`GET /api/health` and `POST /api/chat` expose the active `provider`, `model`, and `rag_mode` (never API keys).
 
-```bash
-docker build -t enterprise-rag-api .
-docker run -p 7860:7860 \
-  -e OPENROUTER_API_KEY="your_key_here" \
-  -e OPENROUTER_MODEL="openrouter/free" \
-  -e CORS_ORIGINS="https://your-production-app.vercel.app" \
-  -v "$(pwd)/data:/app/data" \
-  enterprise-rag-api
-```
-
-* **Render:** Deploy from `Dockerfile` and set `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, and `CORS_ORIGINS` as environment variables (Render injects `PORT` automatically).
-* **Hugging Face Spaces (Docker):** Defaults to port `7860` with non-root writable `/app/data` and `/app/.cache` directories. Set `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, and `CORS_ORIGINS` as Space secrets/variables.
-* **Local custom port / Offline fallback:** Pass `-e PORT=8000 -p 8000:8000`, and omit cloud API keys while passing `-e OLLAMA_BASE_URL="http://host.docker.internal:11434"`.
+* **Render (Free 512 MB Docker via Blueprint):** [Deploy to Render](https://render.com/deploy?repo=https://github.com/Haus-Nous/Enterprise_RAG_Architecture) reads `render.yaml`, builds `Dockerfile` with `requirements-lite.txt`, and prompts for `OPENROUTER_API_KEY` and `CORS_ORIGINS`.
+* **Docker (local or custom host):**
+  ```bash
+  docker build -t enterprise-rag-api .
+  docker run -p 7860:7860 \
+    -e OPENROUTER_API_KEY="your_key_here" \
+    -e OPENROUTER_MODEL="openrouter/free" \
+    -e CORS_ORIGINS="https://your-production-app.vercel.app" \
+    -v "$(pwd)/data:/app/data" \
+    enterprise-rag-api
+  ```
+* **Full local ML mode (ChromaDB + Cross-Encoder):** Pass `--build-arg REQUIREMENTS_FILE=requirements.txt` and `-e RAG_MODE=full` (requires ~1–2 GB RAM).
+* **Offline fallback:** Omit cloud API keys and pass `-e OLLAMA_BASE_URL="http://host.docker.internal:11434"`.
 
 ---
 

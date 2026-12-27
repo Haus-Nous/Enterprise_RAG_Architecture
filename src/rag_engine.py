@@ -3,16 +3,20 @@ RAG Engine with Evidence Tracking and Logging
 Provides transparent visibility into what was retrieved and why
 """
 
+import json
 import math
 import os
 import re
+import urllib.error
+import urllib.request
 import warnings
+from collections import Counter
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import Any, List, Dict, Optional, Tuple
 from datetime import datetime
 import ssl
 
-# Fix for macOS SSL certificate verification errors when unstructured/spacy downloads models
+# Fix for macOS SSL certificate verification errors when downloading models
 try:
     _create_unverified_https_context = ssl._create_unverified_context
 except AttributeError:
@@ -22,41 +26,51 @@ else:
 
 import pdfplumber
 from pptx import Presentation
+from rank_bm25 import BM25Okapi
 
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 
-from langchain_community.document_loaders import UnstructuredMarkdownLoader, WebBaseLoader
-from langchain_community.retrievers import BM25Retriever
-try:
-    from langchain.retrievers import EnsembleRetriever
-except ImportError:
-    from langchain_classic.retrievers import EnsembleRetriever
-
-try:
-    from langchain_chroma import Chroma
-except ImportError:
-    from langchain_community.vectorstores import Chroma
-
-from sentence_transformers import CrossEncoder
-
 from data_models import Evidence
+
+_STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "if", "in", "on", "at", "to", "for",
+    "of", "with", "by", "from", "as", "is", "was", "are", "were", "be", "been",
+    "being", "have", "has", "had", "do", "does", "did", "can", "could", "should",
+    "would", "will", "this", "that", "these", "those", "it", "its", "what",
+    "which", "who", "how", "when", "where", "why", "your", "our", "their",
+}
+
+
+def _tokenize_text(text: str) -> List[str]:
+    """Lightweight tokenizer for BM25 and sparse TF-IDF retrieval."""
+    tokens = re.findall(r"[a-z0-9]+", (text or "").lower())
+    filtered = [t for t in tokens if t not in _STOPWORDS and len(t) > 1]
+    return filtered if filtered else tokens
+
+
+def _cosine_dense(a: List[float], b: List[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
 
 
 class RAGEngine:
-    """RAG Engine with full transparency and evidence tracking"""
+    """RAG Engine supporting both Full (ChromaDB + CrossEncoder) and Lightweight (BM25 + TF-IDF/RRF) modes."""
 
     def __init__(
         self,
-        api_key: str,
+        api_key: Optional[str] = None,
         db_path: str = "./data/chroma_db",
         embed_model: str = "text-embedding-3-large",
         chunk_size: int = 2500,
         chunk_overlap: int = 400,
         verbose: bool = True
     ):
-        self.api_key = api_key
+        self.api_key = api_key or ""
         self.db_path = Path(db_path)
         self.db_path.mkdir(parents=True, exist_ok=True)
         self.collection_name = "ask_my_docs_kb"
@@ -65,31 +79,214 @@ class RAGEngine:
         self.chunk_overlap = chunk_overlap
         self.verbose = verbose
 
-        # Initialize Free Local Embeddings (Runs on your CPU/GPU)
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name="all-MiniLM-L6-v2"
-        )
-
-        # Initialize vector store
-        self.vectorstore = Chroma(
-            collection_name=self.collection_name,
-            embedding_function=self.embeddings,
-            persist_directory=str(self.db_path)
-        )
-        
-        # Initialize CrossEncoder for re-ranking
-        self.reranker = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2', max_length=512)
-
         self.indexing_log: List[Dict] = []
         self.retrieval_log: List[Dict] = []
         self.bm25_retriever = None
-        self.all_documents: List[Document] = []  # Store for BM25
+        self.all_documents: List[Document] = []
         self.last_synced_at: Optional[str] = None
-        self._hydrate_bm25_from_store()
+
+        # Lightweight mode state
+        self.light_index_path = self.db_path / "light_index.json"
+        self.light_bm25: Optional[BM25Okapi] = None
+        self.light_tfidf_vecs: List[Dict[str, float]] = []
+        self.light_idf: Dict[str, float] = {}
+        self.light_embeddings: List[List[float]] = []
+        self.light_embed_model: Optional[str] = None
+
+        # Full mode state
+        self.embeddings = None
+        self.vectorstore = None
+        self.reranker = None
+
+        # Decide mode: explicit RAG_MODE env var or auto-detect installed stack
+        requested_mode = os.getenv("RAG_MODE", "").strip().lower()
+        if requested_mode in ("lightweight", "lite", "light"):
+            self.rag_mode = "lightweight"
+        elif requested_mode == "full":
+            self.rag_mode = "full"
+        else:
+            try:
+                import sentence_transformers  # noqa: F401
+                import langchain_huggingface  # noqa: F401
+                self.rag_mode = "full"
+            except ImportError:
+                self.rag_mode = "lightweight"
+
+        if self.rag_mode == "lightweight":
+            self.embedding_model_name = os.getenv("OPENROUTER_EMBED_MODEL", "").strip() or "tfidf-sparse"
+            self.reranker_model_name = "rrf-lexical-fusion"
+            self._hydrate_light_index()
+            if self.verbose:
+                print(
+                    f"⚡ RAGEngine initialized in LIGHTWEIGHT mode "
+                    f"({len(self.all_documents)} chunks loaded, zero PyTorch overhead)"
+                )
+        else:
+            from langchain_huggingface import HuggingFaceEmbeddings
+            try:
+                from langchain_chroma import Chroma
+            except ImportError:
+                from langchain_community.vectorstores import Chroma
+            from sentence_transformers import CrossEncoder
+
+            self.embedding_model_name = "all-MiniLM-L6-v2"
+            self.reranker_model_name = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+            # Initialize Free Local Embeddings (Runs on CPU/GPU)
+            self.embeddings = HuggingFaceEmbeddings(model_name=self.embedding_model_name)
+
+            # Initialize vector store
+            self.vectorstore = Chroma(
+                collection_name=self.collection_name,
+                embedding_function=self.embeddings,
+                persist_directory=str(self.db_path)
+            )
+
+            # Initialize CrossEncoder for re-ranking
+            self.reranker = CrossEncoder(self.reranker_model_name, max_length=512)
+            self._hydrate_bm25_from_store()
+
+    @property
+    def retrieval_mode(self) -> str:
+        if self.rag_mode == "lightweight":
+            if self.light_embeddings:
+                return "lightweight_hybrid_bm25_embeddings"
+            return "lightweight_hybrid_bm25_tfidf"
+        return "hybrid_bm25_chroma_rerank" if self.bm25_retriever else "vector_chroma_rerank"
+
+    def _get_cloud_embed_config(self) -> Optional[Tuple[str, str, str]]:
+        """Return (api_key, base_url, model) if cloud embeddings are configured."""
+        or_embed_model = os.getenv("OPENROUTER_EMBED_MODEL", "").strip()
+        or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        if or_embed_model and or_key:
+            base = os.getenv("OPENROUTER_BASE_URL", "").strip() or "https://openrouter.ai/api/v1"
+            return (or_key, base.rstrip("/"), or_embed_model)
+
+        oai_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if oai_key and oai_key.lower() not in {"optional_local_key", "your_openai_api_key_here"}:
+            embed_model = os.getenv("OPENAI_EMBED_MODEL", "").strip() or "text-embedding-3-small"
+            return (oai_key, "https://api.openai.com/v1", embed_model)
+        return None
+
+    def _compute_cloud_embeddings(self, texts: List[str]) -> Optional[Tuple[str, List[List[float]]]]:
+        """Optionally compute cloud embeddings; return None gracefully on any error."""
+        cfg = self._get_cloud_embed_config()
+        if not cfg or not texts:
+            return None
+        api_key, base_url, model = cfg
+        try:
+            payload = json.dumps({"model": model, "input": texts}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/embeddings",
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "X-Title": "Enterprise RAG Architecture",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                rows = sorted(data.get("data", []), key=lambda item: item.get("index", 0))
+                vectors = [row["embedding"] for row in rows if "embedding" in row]
+                if len(vectors) == len(texts):
+                    return (model, vectors)
+        except (urllib.error.HTTPError, urllib.error.URLError, Exception) as e:
+            if self.verbose:
+                print(f"  ⚠️ Cloud embeddings unavailable ({e}); using BM25 + TF-IDF fallback.")
+        return None
+
+    def _build_light_index(self, compute_embeddings: bool = False) -> None:
+        """Build BM25Okapi + sparse TF-IDF vectors (and optional cloud embeddings)."""
+        if not self.all_documents:
+            self.light_bm25 = None
+            self.light_tfidf_vecs = []
+            self.light_idf = {}
+            self.light_embeddings = []
+            self.light_embed_model = None
+            self.bm25_retriever = None
+            return
+
+        tokenized_docs = [_tokenize_text(d.page_content) for d in self.all_documents]
+        self.light_bm25 = BM25Okapi(tokenized_docs)
+        self.bm25_retriever = self.light_bm25  # Marks BM25 ready for stats checks
+
+        doc_count = len(tokenized_docs)
+        df: Counter = Counter()
+        for tokens in tokenized_docs:
+            for tok in set(tokens):
+                df[tok] += 1
+
+        self.light_idf = {
+            tok: math.log((doc_count + 1.0) / (freq + 1.0)) + 1.0
+            for tok, freq in df.items()
+        }
+
+        self.light_tfidf_vecs = []
+        for tokens in tokenized_docs:
+            counts = Counter(tokens)
+            vec = {tok: (cnt / len(tokens)) * self.light_idf[tok] for tok, cnt in counts.items()} if tokens else {}
+            norm = math.sqrt(sum(v * v for v in vec.values()))
+            if norm > 0:
+                vec = {k: v / norm for k, v in vec.items()}
+            self.light_tfidf_vecs.append(vec)
+
+        if compute_embeddings:
+            emb_res = self._compute_cloud_embeddings([d.page_content for d in self.all_documents])
+            if emb_res:
+                self.light_embed_model, self.light_embeddings = emb_res
+                self.embedding_model_name = self.light_embed_model
+            else:
+                self.light_embeddings = []
+                self.light_embed_model = None
+                self.embedding_model_name = "tfidf-sparse"
+
+    def _save_light_index(self) -> None:
+        """Persist lightweight index to JSON on disk."""
+        payload = {
+            "last_synced_at": self.last_synced_at,
+            "embed_model": self.light_embed_model,
+            "documents": [
+                {"page_content": d.page_content, "metadata": d.metadata or {}}
+                for d in self.all_documents
+            ],
+            "embeddings": self.light_embeddings,
+        }
+        self.light_index_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.light_index_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+
+    def _hydrate_light_index(self) -> None:
+        """Load persisted lightweight index from JSON if present."""
+        if not self.light_index_path.exists():
+            return
+        try:
+            with open(self.light_index_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            docs = data.get("documents") or []
+            self.all_documents = [
+                Document(page_content=item["page_content"], metadata=item.get("metadata") or {})
+                for item in docs
+                if item.get("page_content", "").strip()
+            ]
+            self.last_synced_at = data.get("last_synced_at")
+            saved_embs = data.get("embeddings") or []
+            if len(saved_embs) == len(self.all_documents) and saved_embs:
+                self.light_embeddings = saved_embs
+                self.light_embed_model = data.get("embed_model")
+                if self.light_embed_model:
+                    self.embedding_model_name = self.light_embed_model
+            self._build_light_index(compute_embeddings=False)
+        except Exception as e:
+            if self.verbose:
+                print(f"  ⚠️ Could not hydrate lightweight index: {e}")
 
     def _hydrate_bm25_from_store(self) -> None:
         """Load existing ChromaDB chunks into BM25 so hybrid search works across restarts."""
         try:
+            from langchain_community.retrievers import BM25Retriever
+
             existing = self.vectorstore.get()
             documents = existing.get("documents") or []
             metadatas = existing.get("metadatas") or []
@@ -144,17 +341,26 @@ class RAGEngine:
         if not md_path.exists():
             return ""
         try:
+            if self.rag_mode == "lightweight":
+                return md_path.read_text(encoding="utf-8", errors="replace").strip()
+            from langchain_community.document_loaders import UnstructuredMarkdownLoader
+
             loader = UnstructuredMarkdownLoader(str(md_path))
             docs = loader.load()
             return "\n\n".join([doc.page_content for doc in docs])
-        except Exception as e:
-            if self.verbose:
-                print(f"  ❌ Markdown extraction failed for {md_path.name}: {e}")
-            return ""
+        except Exception:
+            try:
+                return md_path.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception as e:
+                if self.verbose:
+                    print(f"  ❌ Markdown extraction failed for {md_path.name}: {e}")
+                return ""
 
     def extract_web_text(self, url: str) -> str:
         """Extract text from Web Pages"""
         try:
+            from langchain_community.document_loaders import WebBaseLoader
+
             loader = WebBaseLoader(url)
             docs = loader.load()
             return "\n\n".join([doc.page_content for doc in docs])
@@ -386,7 +592,8 @@ class RAGEngine:
 
                 docs = self.chunk_document(text, "rfp", rfp_file.name)
                 if docs:
-                    self.vectorstore.add_documents(docs)
+                    if self.vectorstore is not None:
+                        self.vectorstore.add_documents(docs)
                     self.all_documents.extend(docs)
                     indexed_count += len(docs)
 
@@ -442,7 +649,8 @@ class RAGEngine:
                 all_docs = docs + approach_docs
 
                 if all_docs:
-                    self.vectorstore.add_documents(all_docs)
+                    if self.vectorstore is not None:
+                        self.vectorstore.add_documents(all_docs)
                     self.all_documents.extend(all_docs)
                     indexed_count += len(all_docs)
 
@@ -486,7 +694,8 @@ class RAGEngine:
 
                     docs = self.chunk_document(text, "markdown", md_file.name, preserve_structure=False)
                     if docs:
-                        self.vectorstore.add_documents(docs)
+                        if self.vectorstore is not None:
+                            self.vectorstore.add_documents(docs)
                         self.all_documents.extend(docs)
                         indexed_count += len(docs)
 
@@ -508,16 +717,24 @@ class RAGEngine:
                     if self.verbose:
                         print(f"    ❌ {error_msg}")
                         
-        # Setup BM25 Retriever if documents exist
-        if self.all_documents:
-            self.bm25_retriever = BM25Retriever.from_documents(self.all_documents)
-            self.bm25_retriever.k = 10
+        # Build lexical/hybrid index
+        if self.rag_mode == "lightweight":
+            self._build_light_index(compute_embeddings=True)
+            synced_at = datetime.now().isoformat()
+            self.last_synced_at = synced_at
+            self._save_light_index()
         else:
-            self.bm25_retriever = None
+            if self.all_documents:
+                from langchain_community.retrievers import BM25Retriever
+
+                self.bm25_retriever = BM25Retriever.from_documents(self.all_documents)
+                self.bm25_retriever.k = 10
+            else:
+                self.bm25_retriever = None
+            synced_at = datetime.now().isoformat()
+            self.last_synced_at = synced_at
 
         duration = (datetime.now() - start_time).total_seconds()
-        synced_at = datetime.now().isoformat()
-        self.last_synced_at = synced_at
 
         # Log indexing results
         log_entry = {
@@ -571,50 +788,136 @@ class RAGEngine:
             print(f"   Top-K final: {k}")
 
         try:
-            # Use EnsembleRetriever for Hybrid Search if BM25 is configured
-            if self.bm25_retriever:
-                vector_retriever = self.vectorstore.as_retriever(search_kwargs={"k": k*2})
-                ensemble_retriever = EnsembleRetriever(
-                    retrievers=[self.bm25_retriever, vector_retriever],
-                    weights=[0.3, 0.7]
-                )
-                retrieved_docs = ensemble_retriever.invoke(enhanced_query)
+            if self.rag_mode == "lightweight":
+                if not self.all_documents or self.light_bm25 is None:
+                    return []
+
+                q_tokens = _tokenize_text(enhanced_query)
+                if not q_tokens:
+                    return []
+
+                # 1. BM25 lexical scores
+                bm25_scores = list(self.light_bm25.get_scores(q_tokens))
+
+                # 2. Sparse TF-IDF cosine similarity scores
+                q_counts = Counter(q_tokens)
+                q_vec = {
+                    tok: (cnt / len(q_tokens)) * self.light_idf.get(tok, 0.0)
+                    for tok, cnt in q_counts.items()
+                    if tok in self.light_idf
+                }
+                q_norm = math.sqrt(sum(v * v for v in q_vec.values()))
+                tfidf_scores: List[float] = []
+                if q_norm > 0:
+                    q_vec = {k: v / q_norm for k, v in q_vec.items()}
+                    for doc_vec in self.light_tfidf_vecs:
+                        tfidf_scores.append(sum(val * doc_vec.get(tok, 0.0) for tok, val in q_vec.items()))
+                else:
+                    tfidf_scores = [0.0] * len(self.all_documents)
+
+                # 3. Optional cloud embedding similarity
+                embed_scores: Optional[List[float]] = None
+                if self.light_embeddings and len(self.light_embeddings) == len(self.all_documents):
+                    q_emb_res = self._compute_cloud_embeddings([enhanced_query])
+                    if q_emb_res and q_emb_res[1]:
+                        qv = q_emb_res[1][0]
+                        embed_scores = [_cosine_dense(qv, dv) for dv in self.light_embeddings]
+
+                # Filter candidate indices by doc_types
+                indices = [
+                    i for i, d in enumerate(self.all_documents)
+                    if not doc_types or d.metadata.get("doc_type") in doc_types
+                ]
+                if not indices:
+                    return []
+
+                # Reciprocal Rank Fusion (RRF) across available signals
+                rrf_k = 60.0
+                bm25_rank = {idx: rank for rank, idx in enumerate(sorted(indices, key=lambda i: bm25_scores[i], reverse=True), 1)}
+                tfidf_rank = {idx: rank for rank, idx in enumerate(sorted(indices, key=lambda i: tfidf_scores[i], reverse=True), 1)}
+                embed_rank = None
+                if embed_scores is not None:
+                    embed_rank = {idx: rank for rank, idx in enumerate(sorted(indices, key=lambda i: embed_scores[i], reverse=True), 1)}
+
+                scored: List[Tuple[int, float, float]] = []
+                max_bm25 = max([bm25_scores[i] for i in indices] + [1e-9])
+                for idx in indices:
+                    if embed_rank is not None:
+                        rrf = 0.35 / (rrf_k + bm25_rank[idx]) + 0.25 / (rrf_k + tfidf_rank[idx]) + 0.40 / (rrf_k + embed_rank[idx])
+                        blend = 0.35 * max(bm25_scores[idx] / max_bm25, 0.0) + 0.25 * max(tfidf_scores[idx], 0.0) + 0.40 * max(embed_scores[idx], 0.0)
+                    else:
+                        rrf = 0.55 / (rrf_k + bm25_rank[idx]) + 0.45 / (rrf_k + tfidf_rank[idx])
+                        blend = 0.55 * max(bm25_scores[idx] / max_bm25, 0.0) + 0.45 * max(tfidf_scores[idx], 0.0)
+                    scored.append((idx, rrf, min(max(blend, 0.0), 1.0)))
+
+                scored.sort(key=lambda item: (item[2], item[1]), reverse=True)
+                top_items = scored[:k]
+
+                evidence_list = []
+                for rank_num, (idx, rrf_score, norm_score) in enumerate(top_items, 1):
+                    doc = self.all_documents[idx]
+                    metadata = dict(doc.metadata or {})
+                    metadata["raw_rerank_score"] = round(float(rrf_score), 4)
+                    metadata.setdefault("chunk_id", f"{metadata.get('source', 'unknown')}#c{rank_num}")
+                    evidence_list.append(
+                        Evidence(
+                            source_file=metadata.get("source", "unknown"),
+                            doc_type=metadata.get("doc_type", "unknown"),
+                            content=doc.page_content,
+                            similarity_score=round(float(norm_score), 4),
+                            metadata=metadata,
+                        )
+                    )
             else:
-                retrieved_docs = self.vectorstore.similarity_search(enhanced_query, k=k*2)
-                
-            if not retrieved_docs:
-                return []
-                
-            # Filter by doc_types if specified
-            if doc_types:
-                retrieved_docs = [doc for doc in retrieved_docs if doc.metadata.get("doc_type") in doc_types]
+                # Full mode: EnsembleRetriever + Cross-Encoder Re-ranking
+                if self.bm25_retriever:
+                    try:
+                        from langchain.retrievers import EnsembleRetriever
+                    except ImportError:
+                        from langchain_classic.retrievers import EnsembleRetriever
 
-            # Cross-Encoder Re-ranking
-            pairs = [[query, doc.page_content] for doc in retrieved_docs]
-            scores = self.reranker.predict(pairs)
-            
-            # Combine docs and scores, then sort
-            doc_score_pairs = list(zip(retrieved_docs, scores))
-            doc_score_pairs.sort(key=lambda x: x[1], reverse=True) # Higher score is better for CrossEncoder
-            
-            # Take top K
-            top_scored_docs = doc_score_pairs[:k]
+                    vector_retriever = self.vectorstore.as_retriever(search_kwargs={"k": k*2})
+                    ensemble_retriever = EnsembleRetriever(
+                        retrievers=[self.bm25_retriever, vector_retriever],
+                        weights=[0.3, 0.7]
+                    )
+                    retrieved_docs = ensemble_retriever.invoke(enhanced_query)
+                else:
+                    retrieved_docs = self.vectorstore.similarity_search(enhanced_query, k=k*2)
 
-            # Convert to Evidence objects
-            evidence_list = []
-            for idx, (doc, score) in enumerate(top_scored_docs, 1):
-                raw_score = float(score)
-                metadata = dict(doc.metadata or {})
-                metadata["raw_rerank_score"] = round(raw_score, 4)
-                metadata.setdefault("chunk_id", f"{metadata.get('source', 'unknown')}#c{idx}")
-                evidence = Evidence(
-                    source_file=metadata.get("source", "unknown"),
-                    doc_type=metadata.get("doc_type", "unknown"),
-                    content=doc.page_content,
-                    similarity_score=self._normalize_rerank_score(raw_score),
-                    metadata=metadata
-                )
-                evidence_list.append(evidence)
+                if not retrieved_docs:
+                    return []
+
+                # Filter by doc_types if specified
+                if doc_types:
+                    retrieved_docs = [doc for doc in retrieved_docs if doc.metadata.get("doc_type") in doc_types]
+
+                # Cross-Encoder Re-ranking
+                pairs = [[query, doc.page_content] for doc in retrieved_docs]
+                scores = self.reranker.predict(pairs)
+
+                # Combine docs and scores, then sort
+                doc_score_pairs = list(zip(retrieved_docs, scores))
+                doc_score_pairs.sort(key=lambda x: x[1], reverse=True)
+
+                # Take top K
+                top_scored_docs = doc_score_pairs[:k]
+
+                # Convert to Evidence objects
+                evidence_list = []
+                for idx, (doc, score) in enumerate(top_scored_docs, 1):
+                    raw_score = float(score)
+                    metadata = dict(doc.metadata or {})
+                    metadata["raw_rerank_score"] = round(raw_score, 4)
+                    metadata.setdefault("chunk_id", f"{metadata.get('source', 'unknown')}#c{idx}")
+                    evidence = Evidence(
+                        source_file=metadata.get("source", "unknown"),
+                        doc_type=metadata.get("doc_type", "unknown"),
+                        content=doc.page_content,
+                        similarity_score=self._normalize_rerank_score(raw_score),
+                        metadata=metadata
+                    )
+                    evidence_list.append(evidence)
 
             duration = (datetime.now() - start_time).total_seconds()
 
@@ -746,15 +1049,37 @@ class RAGEngine:
     def get_collection_stats(self) -> Dict:
         """Get statistics about the vector store collection"""
         try:
+            if self.rag_mode == "lightweight":
+                sources: Dict[str, int] = {}
+                source_types: Dict[str, str] = {}
+                doc_types: Dict[str, int] = {"rfp": 0, "proposal": 0, "markdown": 0}
+                for doc in self.all_documents:
+                    metadata = doc.metadata or {}
+                    source = metadata.get("source", "unknown")
+                    doc_type = metadata.get("doc_type", "unknown")
+                    sources[source] = sources.get(source, 0) + 1
+                    source_types[source] = doc_type
+                    doc_types[doc_type] = doc_types.get(doc_type, 0) + 1
+                return {
+                    "total_chunks": len(self.all_documents),
+                    "unique_sources": len(sources),
+                    "doc_types": doc_types,
+                    "sources": sources,
+                    "source_types": source_types,
+                    "last_synced_at": self.last_synced_at,
+                    "bm25_ready": self.light_bm25 is not None,
+                    "rag_mode": self.rag_mode,
+                }
+
             collection = self.vectorstore._collection
             count = collection.count()
 
             # Get all documents to analyze
             all_docs = self.vectorstore.get()
 
-            sources: Dict[str, int] = {}
-            source_types: Dict[str, str] = {}
-            doc_types: Dict[str, int] = {"rfp": 0, "proposal": 0, "markdown": 0}
+            sources = {}
+            source_types = {}
+            doc_types = {"rfp": 0, "proposal": 0, "markdown": 0}
 
             if all_docs and 'metadatas' in all_docs:
                 for metadata in all_docs['metadatas']:
@@ -775,6 +1100,7 @@ class RAGEngine:
                 "source_types": source_types,
                 "last_synced_at": self.last_synced_at,
                 "bm25_ready": self.bm25_retriever is not None,
+                "rag_mode": self.rag_mode,
             }
         except Exception as e:
             if self.verbose:
@@ -784,6 +1110,25 @@ class RAGEngine:
     def clear_collection(self):
         """Clear all documents from the vector store"""
         try:
+            if self.rag_mode == "lightweight":
+                self.all_documents = []
+                self.light_bm25 = None
+                self.light_tfidf_vecs = []
+                self.light_idf = {}
+                self.light_embeddings = []
+                self.light_embed_model = None
+                self.bm25_retriever = None
+                if self.light_index_path.exists():
+                    self.light_index_path.unlink(missing_ok=True)
+                if self.verbose:
+                    print("✅ Lightweight index cleared")
+                return
+
+            try:
+                from langchain_chroma import Chroma
+            except ImportError:
+                from langchain_community.vectorstores import Chroma
+
             # Delete and recreate collection with consistent name
             self.vectorstore._client.delete_collection(self.vectorstore._collection.name)
 

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: enterprise-rag-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: RAG_MODE
+        value: lightweight
+      - key: OPENROUTER_MODEL
+        value: openrouter/free
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: CHROMA_DB_PATH
+        value: /app/data/chroma_db

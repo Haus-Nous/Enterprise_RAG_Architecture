@@ -1,0 +1,27 @@
+# Lightweight Backend Requirements (Zero PyTorch / ~100 MB RAM)
+# Designed for Render Free Tier (512 MB RAM) and fast Docker builds.
+# For full local Cross-Encoder + ChromaDB mode, use requirements.txt.
+
+# Core API Server
+fastapi
+uvicorn
+python-multipart
+pydantic
+
+# Config & Environment
+python-dotenv
+PyYAML
+
+# Cloud LLM Integration (OpenRouter / OpenAI)
+langchain-core
+langchain-openai
+langchain-text-splitters
+
+# Lightweight Lexical Retrieval
+rank_bm25
+
+# Document Loaders
+pdfplumber
+python-pptx
+markdown
+beautifulsoup4

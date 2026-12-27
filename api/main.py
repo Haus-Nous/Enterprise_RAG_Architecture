@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT_DIR / "src"
 DATA_DIR = ROOT_DIR / "data"
+SAMPLE_DOCS_DIR = ROOT_DIR / "sample_docs"
 TESTS_DIR = ROOT_DIR / "tests"
 
 if str(SRC_DIR) not in sys.path:
@@ -94,10 +95,24 @@ rag_engine: Optional[RAGEngine] = None
 qa_agent: Optional[AskMyDocsAgent] = None
 
 
+def _seed_sample_docs_if_empty() -> None:
+    """Seed non-confidential sample markdown docs on fresh cloud deployments."""
+    if not SAMPLE_DOCS_DIR.exists():
+        return
+    if _list_disk_documents():
+        return
+    md_target = DATA_DIR / "markdown"
+    md_target.mkdir(parents=True, exist_ok=True)
+    for sample in sorted(SAMPLE_DOCS_DIR.glob("*.md")):
+        if sample.is_file():
+            shutil.copy2(sample, md_target / sample.name)
+
+
 def get_rag_engine() -> RAGEngine:
     global rag_engine
     if rag_engine is None:
-        api_key = os.getenv("OPENAI_API_KEY", "optional_local_key")
+        _seed_sample_docs_if_empty()
+        api_key = os.getenv("OPENAI_API_KEY", "")
         chunk_size = int(os.getenv("CHUNK_SIZE", "2500"))
         chunk_overlap = int(os.getenv("CHUNK_OVERLAP", "400"))
         db_path = os.getenv("CHROMA_DB_PATH", str(DATA_DIR / "chroma_db"))
@@ -108,6 +123,13 @@ def get_rag_engine() -> RAGEngine:
             chunk_overlap=chunk_overlap,
             verbose=True,
         )
+        # In lightweight mode on ephemeral cloud disks, auto-index seeded docs once
+        if rag_engine.rag_mode == "lightweight" and not rag_engine.all_documents and _list_disk_documents():
+            rag_engine.index_documents(
+                rfp_dir=str(DATA_DIR / "rfps"),
+                proposal_dir=str(DATA_DIR / "proposals"),
+                md_dir=str(DATA_DIR / "markdown"),
+            )
     return rag_engine
 
 
@@ -176,14 +198,30 @@ def health_check() -> Dict[str, Any]:
         stats = rag_engine.get_collection_stats()
     llm_info = get_active_llm_info()
 
+    rag_mode = (
+        rag_engine.rag_mode
+        if rag_engine is not None
+        else (os.getenv("RAG_MODE", "").strip().lower() or "auto")
+    )
+    if rag_engine is not None:
+        embed_model = rag_engine.embedding_model_name
+        reranker_model = rag_engine.reranker_model_name
+    elif rag_mode in ("lightweight", "lite", "light"):
+        embed_model = os.getenv("OPENROUTER_EMBED_MODEL", "").strip() or "tfidf-sparse"
+        reranker_model = "rrf-lexical-fusion"
+    else:
+        embed_model = "all-MiniLM-L6-v2"
+        reranker_model = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
     return {
         "status": "ok",
         "message": "Enterprise RAG API is running",
         "mode": "live",
+        "rag_mode": rag_mode,
         "provider": llm_info["provider"],
         "model": llm_info["model"],
-        "embedding_model": "all-MiniLM-L6-v2",
-        "reranker_model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        "embedding_model": embed_model,
+        "reranker_model": reranker_model,
         "engine_initialized": rag_engine is not None,
         "documents_on_disk": len(disk_docs),
         "total_chunks": stats.get("total_chunks", 0) if stats else None,
@@ -263,7 +301,7 @@ def handle_chat(request: ChatRequest):
             execution_time_seconds=round(float(exec_time), 3),
             provider=agent.provider,
             model=agent.model,
-            retrieval_mode="hybrid_bm25_chroma_rerank" if rag.bm25_retriever else "vector_chroma_rerank",
+            retrieval_mode=rag.retrieval_mode,
         )
     except HTTPException:
         raise
