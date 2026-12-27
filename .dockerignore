@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+frontend
+notebooks
+__pycache__
+*.py[cod]
+*.log
+.DS_Store
+data/chroma_db
+data/rfps/*
+data/markdown/*
+data/proposals/*
+.venv
+venv

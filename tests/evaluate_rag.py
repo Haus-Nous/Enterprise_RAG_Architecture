@@ -6,6 +6,7 @@ Assesses Answer Relevancy, Faithfulness, Context Precision, and Context Recall.
 
 import os
 import json
+from datetime import datetime
 import pandas as pd
 from pathlib import Path
 from datasets import Dataset
@@ -59,6 +60,7 @@ def run_evaluation(dataset_path: str = "tests/eval_dataset.json", output_path: s
         "contexts": [],
         "ground_truth": []
     }
+    latencies = []
     
     print("Generating answers using QA Agent and Hybrid RAG...")
     for item in raw_data:
@@ -66,7 +68,8 @@ def run_evaluation(dataset_path: str = "tests/eval_dataset.json", output_path: s
         ground_truth = item["ground_truth"]
         
         # Run through our pipeline
-        answer, evidence, _ = qa_agent.answer_query(question, rag_engine, top_k=5)
+        answer, evidence, exec_time = qa_agent.answer_query(question, rag_engine, top_k=5)
+        latencies.append(round(float(exec_time), 3))
         
         # Compile response contexts specifically as a list of strings for Ragas
         retrieved_contexts = [e.content for e in evidence]
@@ -97,19 +100,28 @@ def run_evaluation(dataset_path: str = "tests/eval_dataset.json", output_path: s
     # 5. Output and Save
     print("\n--- Evaluation Results ---")
     df = results.to_pandas()
+    df["latency_seconds"] = latencies
+    avg_latency = round(sum(latencies) / len(latencies), 3) if latencies else 0.0
     
     summary = {
-        "faithfulness": df["faithfulness"].mean() if "faithfulness" in df else 0.0,
-        "answer_relevancy": df["answer_relevancy"].mean() if "answer_relevancy" in df else 0.0,
-        "context_precision": df["context_precision"].mean() if "context_precision" in df else 0.0,
-        "context_recall": df["context_recall"].mean() if "context_recall" in df else 0.0,
+        "faithfulness": round(float(df["faithfulness"].mean()), 4) if "faithfulness" in df else 0.0,
+        "answer_relevancy": round(float(df["answer_relevancy"].mean()), 4) if "answer_relevancy" in df else 0.0,
+        "context_precision": round(float(df["context_precision"].mean()), 4) if "context_precision" in df else 0.0,
+        "context_recall": round(float(df["context_recall"].mean()), 4) if "context_recall" in df else 0.0,
+        "average_latency_seconds": avg_latency,
+        "dataset_size": len(raw_data),
+        "evaluated_at": datetime.now().isoformat(),
     }
     
     print(json.dumps(summary, indent=4))
     
-    # Save detailed
+    # Save detailed and summary JSON
     df.to_json(output_path, orient='records', indent=4)
+    summary_path = Path(output_path).with_name("eval_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=4)
     print(f"✅ Saved detailed evaluation results to {output_path}")
+    print(f"✅ Saved evaluation summary to {summary_path}")
 
     return summary
     

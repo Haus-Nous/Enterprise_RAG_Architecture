@@ -3,7 +3,9 @@ RAG Engine with Evidence Tracking and Logging
 Provides transparent visibility into what was retrieved and why
 """
 
+import math
 import os
+import re
 import warnings
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
@@ -57,6 +59,7 @@ class RAGEngine:
         self.api_key = api_key
         self.db_path = Path(db_path)
         self.db_path.mkdir(parents=True, exist_ok=True)
+        self.collection_name = "ask_my_docs_kb"
 
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
@@ -69,7 +72,7 @@ class RAGEngine:
 
         # Initialize vector store
         self.vectorstore = Chroma(
-            collection_name="ask_my_docs_kb",
+            collection_name=self.collection_name,
             embedding_function=self.embeddings,
             persist_directory=str(self.db_path)
         )
@@ -80,7 +83,34 @@ class RAGEngine:
         self.indexing_log: List[Dict] = []
         self.retrieval_log: List[Dict] = []
         self.bm25_retriever = None
-        self.all_documents = [] # Store for BM25
+        self.all_documents: List[Document] = []  # Store for BM25
+        self.last_synced_at: Optional[str] = None
+        self._hydrate_bm25_from_store()
+
+    def _hydrate_bm25_from_store(self) -> None:
+        """Load existing ChromaDB chunks into BM25 so hybrid search works across restarts."""
+        try:
+            existing = self.vectorstore.get()
+            documents = existing.get("documents") or []
+            metadatas = existing.get("metadatas") or []
+            if documents:
+                self.all_documents = [
+                    Document(page_content=text, metadata=meta or {})
+                    for text, meta in zip(documents, metadatas)
+                    if text and text.strip()
+                ]
+                if self.all_documents:
+                    self.bm25_retriever = BM25Retriever.from_documents(self.all_documents)
+                    self.bm25_retriever.k = 10
+        except Exception as e:
+            if self.verbose:
+                print(f"  ⚠️ Could not hydrate BM25 index from ChromaDB: {e}")
+
+    @staticmethod
+    def _normalize_rerank_score(raw_score: float) -> float:
+        """Convert a CrossEncoder logit score into a bounded 0..1 relevance score."""
+        clamped = max(min(float(raw_score), 20.0), -20.0)
+        return round(1.0 / (1.0 + math.exp(-clamped)), 4)
 
     def extract_pdf_text(self, pdf_path: Path) -> str:
         """Extract text from PDF with error handling"""
@@ -292,33 +322,50 @@ class RAGEngine:
             )
 
             texts = splitter.split_text(text)
+            current_page = None
 
             for i, chunk in enumerate(texts):
-                if chunk.strip():
-                    chunks.append(Document(
-                        page_content=chunk.strip(),
-                        metadata={
-                            "source": source,
-                            "doc_type": doc_type,
-                            "chunk": i,
-                            "chunk_type": "semantic"
-                        }
-                    ))
+                cleaned = chunk.strip()
+                if not cleaned:
+                    continue
+
+                page_matches = re.findall(r"\[Page\s+(\d+)\]", cleaned)
+                if page_matches:
+                    current_page = int(page_matches[0])
+
+                metadata = {
+                    "source": source,
+                    "doc_type": doc_type,
+                    "chunk": i,
+                    "chunk_id": f"{source}#c{i + 1}",
+                    "chunk_type": "semantic"
+                }
+                if current_page is not None:
+                    metadata["page"] = current_page
+                    metadata["chunk_id"] = f"{source}#p{current_page}-c{i + 1}"
+
+                chunks.append(Document(
+                    page_content=cleaned,
+                    metadata=metadata
+                ))
 
         return chunks
 
     def index_documents(
         self,
         rfp_dir: str = "./data/rfps",
-        proposal_dir: str = "./data/proposals"
+        proposal_dir: str = "./data/proposals",
+        md_dir: str = "./data/markdown"
     ) -> Dict[str, any]:
         """Index all documents with detailed logging"""
         rfp_path = Path(rfp_dir)
         proposal_path = Path(proposal_dir)
+        md_path = Path(md_dir)
 
         indexed_count = 0
         errors = []
         file_details = []
+        self.all_documents = []
 
         start_time = datetime.now()
 
@@ -326,7 +373,7 @@ class RAGEngine:
         if self.verbose:
             print("📄 Indexing RFP documents...")
 
-        rfp_files = list(rfp_path.glob("*.pdf"))
+        rfp_files = sorted(rfp_path.glob("*.pdf")) if rfp_path.exists() else []
         for rfp_file in rfp_files:
             try:
                 if self.verbose:
@@ -340,6 +387,7 @@ class RAGEngine:
                 docs = self.chunk_document(text, "rfp", rfp_file.name)
                 if docs:
                     self.vectorstore.add_documents(docs)
+                    self.all_documents.extend(docs)
                     indexed_count += len(docs)
 
                     file_details.append({
@@ -364,7 +412,7 @@ class RAGEngine:
         if self.verbose:
             print("\n🎨 Indexing Proposal documents...")
 
-        proposal_files = list(proposal_path.glob("*.pptx"))
+        proposal_files = sorted(proposal_path.glob("*.pptx")) if proposal_path.exists() else []
         for proposal_file in proposal_files:
             try:
                 if self.verbose:
@@ -395,6 +443,7 @@ class RAGEngine:
 
                 if all_docs:
                     self.vectorstore.add_documents(all_docs)
+                    self.all_documents.extend(all_docs)
                     indexed_count += len(all_docs)
 
                     file_details.append({
@@ -420,12 +469,11 @@ class RAGEngine:
                     print(f"    ❌ {error_msg}")
                     
         # Index Markdown files
-        md_dir = Path("./data/markdown")
-        if md_dir.exists():
+        if md_path.exists():
             if self.verbose:
                 print("\n📝 Indexing Markdown documents...")
                 
-            md_files = list(md_dir.glob("*.md"))
+            md_files = sorted(md_path.glob("*.md"))
             for md_file in md_files:
                 try:
                     if self.verbose:
@@ -464,17 +512,24 @@ class RAGEngine:
         if self.all_documents:
             self.bm25_retriever = BM25Retriever.from_documents(self.all_documents)
             self.bm25_retriever.k = 10
+        else:
+            self.bm25_retriever = None
 
         duration = (datetime.now() - start_time).total_seconds()
+        synced_at = datetime.now().isoformat()
+        self.last_synced_at = synced_at
 
         # Log indexing results
         log_entry = {
-            "timestamp": datetime.now(),
+            "timestamp": synced_at,
             "total_chunks": indexed_count,
+            "documents_processed": len(file_details),
+            "chunks_generated": indexed_count,
             "rfp_count": len([f for f in file_details if f["type"] == "rfp"]),
             "proposal_count": len([f for f in file_details if f["type"] == "proposal"]),
+            "markdown_count": len([f for f in file_details if f["type"] == "markdown"]),
             "errors": errors,
-            "duration_seconds": duration,
+            "duration_seconds": round(duration, 3),
             "file_details": file_details
         }
 
@@ -547,13 +602,17 @@ class RAGEngine:
 
             # Convert to Evidence objects
             evidence_list = []
-            for doc, score in top_scored_docs:
+            for idx, (doc, score) in enumerate(top_scored_docs, 1):
+                raw_score = float(score)
+                metadata = dict(doc.metadata or {})
+                metadata["raw_rerank_score"] = round(raw_score, 4)
+                metadata.setdefault("chunk_id", f"{metadata.get('source', 'unknown')}#c{idx}")
                 evidence = Evidence(
-                    source_file=doc.metadata.get("source", "unknown"),
-                    doc_type=doc.metadata.get("doc_type", "unknown"),
+                    source_file=metadata.get("source", "unknown"),
+                    doc_type=metadata.get("doc_type", "unknown"),
                     content=doc.page_content,
-                    similarity_score=float(score), # Now represents cross-encoder score
-                    metadata=doc.metadata
+                    similarity_score=self._normalize_rerank_score(raw_score),
+                    metadata=metadata
                 )
                 evidence_list.append(evidence)
 
@@ -693,40 +752,48 @@ class RAGEngine:
             # Get all documents to analyze
             all_docs = self.vectorstore.get()
 
-            sources = {}
-            doc_types = {"rfp": 0, "proposal": 0}
+            sources: Dict[str, int] = {}
+            source_types: Dict[str, str] = {}
+            doc_types: Dict[str, int] = {"rfp": 0, "proposal": 0, "markdown": 0}
 
             if all_docs and 'metadatas' in all_docs:
                 for metadata in all_docs['metadatas']:
+                    if not metadata:
+                        continue
                     source = metadata.get('source', 'unknown')
                     doc_type = metadata.get('doc_type', 'unknown')
 
                     sources[source] = sources.get(source, 0) + 1
-                    if doc_type in doc_types:
-                        doc_types[doc_type] += 1
+                    source_types[source] = doc_type
+                    doc_types[doc_type] = doc_types.get(doc_type, 0) + 1
 
             return {
                 "total_chunks": count,
                 "unique_sources": len(sources),
                 "doc_types": doc_types,
-                "sources": sources
+                "sources": sources,
+                "source_types": source_types,
+                "last_synced_at": self.last_synced_at,
+                "bm25_ready": self.bm25_retriever is not None,
             }
         except Exception as e:
             if self.verbose:
                 print(f"⚠️ Could not get collection stats: {e}")
-            return {"total_chunks": 0, "unique_sources": 0}
+            return {"total_chunks": 0, "unique_sources": 0, "sources": {}, "source_types": {}}
 
     def clear_collection(self):
         """Clear all documents from the vector store"""
         try:
-            # Delete and recreate collection
+            # Delete and recreate collection with consistent name
             self.vectorstore._client.delete_collection(self.vectorstore._collection.name)
 
             self.vectorstore = Chroma(
-                collection_name="rfp_proposal_kb",
+                collection_name=self.collection_name,
                 embedding_function=self.embeddings,
                 persist_directory=str(self.db_path)
             )
+            self.all_documents = []
+            self.bm25_retriever = None
 
             if self.verbose:
                 print("✅ Collection cleared")
