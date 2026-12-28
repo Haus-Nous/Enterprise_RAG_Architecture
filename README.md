@@ -1,6 +1,7 @@
 # Enterprise RAG Architecture
 
-**Live Demo:** https://enterprise-rag-architecture.vercel.app
+**Live Demo:** https://enterprise-rag-architecture.vercel.app  
+**Live API:** https://enterprise-rag-api-dug0.onrender.com/api/health
 
 A deployment-ready, full-stack Retrieval-Augmented Generation (RAG) web application engineered for enterprise document Q&A with **Hybrid Retrieval**, **Cross-Encoder Re-Ranking**, **Strict Inline Citations**, an **Offline Ragas Evaluation Pipeline**, and a **Zero-Key Interactive Demo Mode**.
 
